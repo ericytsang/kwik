@@ -1,5 +1,6 @@
 /*
  * Copyright © 2019, 2020, 2021, 2022, 2023, 2024, 2025, 2026 Peter Doornbosch
+ * Changed for Pic Sync (Dec 25 2026): a close for a transport error keeps the error's message. See app/picsync/kwik/README.md.
  *
  * This file is part of Kwik, an implementation of the QUIC protocol in Java.
  *
@@ -437,7 +438,8 @@ public abstract class QuicConnectionImpl implements QuicConnection, PacketProces
         }
         catch (TransportError e) {
             cryptoProcessingErrorOcurred(e);
-            immediateCloseWithError(e.getTransportErrorCode().value, "");
+            String reason = closeReason(e);
+            immediateCloseWithError(e.getTransportErrorCode().value, reason != null? reason: "");
         }
     }
 
@@ -482,7 +484,7 @@ public abstract class QuicConnectionImpl implements QuicConnection, PacketProces
         try {
             flowController.process(maxStreamDataFrame);
         } catch (TransportError transportError) {
-            immediateCloseWithError(transportError.getTransportErrorCode().value, null);
+            immediateCloseWithError(transportError.getTransportErrorCode().value, closeReason(transportError));
         }
     }
     @Override
@@ -545,7 +547,7 @@ public abstract class QuicConnectionImpl implements QuicConnection, PacketProces
             getStreamManager().process(resetStreamFrame);
         }
         catch (TransportError transportError) {
-            immediateCloseWithError(transportError.getTransportErrorCode().value, null);
+            immediateCloseWithError(transportError.getTransportErrorCode().value, closeReason(transportError));
         }
     }
 
@@ -559,7 +561,7 @@ public abstract class QuicConnectionImpl implements QuicConnection, PacketProces
             getStreamManager().process(resetStreamAtFrame);
         }
         catch (TransportError transportError) {
-            immediateCloseWithError(transportError.getTransportErrorCode().value, null);
+            immediateCloseWithError(transportError.getTransportErrorCode().value, closeReason(transportError));
         }
     }
 
@@ -574,7 +576,7 @@ public abstract class QuicConnectionImpl implements QuicConnection, PacketProces
             getStreamManager().process(streamFrame);
         }
         catch (TransportError transportError) {
-            immediateCloseWithError(transportError.getTransportErrorCode().value, null);
+            immediateCloseWithError(transportError.getTransportErrorCode().value, closeReason(transportError));
         }
     }
 
@@ -901,6 +903,19 @@ public abstract class QuicConnectionImpl implements QuicConnection, PacketProces
      */
     protected void postTerminateHook() {
         callbackThread.shutdown();
+    }
+
+    /**
+     * The message a transport error was raised with, without the code its exception message starts with, or null when
+     * it was raised without one, so a close for it names its cause, as the reason phrase of the CONNECTION_CLOSE too.
+     */
+    static String closeReason(TransportError error) {
+        String message = error.getMessage();
+        String prefix = error.getTransportErrorCode() + ": ";
+        if (message == null || message.equals(error.getTransportErrorCode().toString())) {
+            return null;
+        }
+        return message.startsWith(prefix)? message.substring(prefix.length()): message;
     }
 
     protected int quicError(TlsProtocolException tlsError) {
