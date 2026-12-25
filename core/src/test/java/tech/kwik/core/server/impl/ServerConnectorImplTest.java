@@ -22,6 +22,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 import tech.kwik.core.QuicConnection;
 import tech.kwik.core.QuicConstants;
@@ -398,6 +399,50 @@ class ServerConnectorImplTest {
     }
     //endregion
 
+    //region stateless reset
+    @Test
+    void shortHeaderPacketForUnknownConnectionShouldLeadToStatelessReset() throws Exception {
+        // Given
+        ByteBuffer buffer = shortHeaderPacket(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }, 60);
+
+        // When
+        server.process(createPacket(buffer));
+
+        // Then
+        // https://www.rfc-editor.org/rfc/rfc9000.html#section-10.3
+        // "An endpoint MUST ensure that every Stateless Reset that it sends is smaller than the packet that triggered it"
+        // "the smallest possible packet that can be sent (...) is 21 bytes"; first two bits: 0 (short header), 1 (fixed bit)
+        DatagramPacket reset = captureSentDatagrams(1).get(0);
+        assertThat(reset.getLength()).isBetween(21, 59);
+        assertThat(reset.getData()[reset.getOffset()] & 0xc0).isEqualTo(0x40);
+    }
+
+    @Test
+    void statelessResetsForSameConnectionIdShouldEndInSameToken() throws Exception {
+        // When
+        server.process(createPacket(shortHeaderPacket(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }, 60)));
+        server.process(createPacket(shortHeaderPacket(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }, 50)));
+        server.process(createPacket(shortHeaderPacket(new byte[] { 8, 7, 6, 5, 4, 3, 2, 1 }, 60)));
+
+        // Then
+        List<DatagramPacket> resets = captureSentDatagrams(3);
+        assertThat(lastSixteenBytes(resets.get(1))).isEqualTo(lastSixteenBytes(resets.get(0)));
+        assertThat(lastSixteenBytes(resets.get(2))).isNotEqualTo(lastSixteenBytes(resets.get(0)));
+    }
+
+    @Test
+    void shortHeaderPacketTooSmallForSmallerStatelessResetShouldNotBeAnswered() throws Exception {
+        // Given
+        ByteBuffer buffer = shortHeaderPacket(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 }, 21);
+
+        // When
+        server.process(createPacket(buffer));
+
+        // Then
+        verify(serverSocket, never()).send(any(DatagramPacket.class));
+    }
+    //endregion
+
     //region helper methods
     private ByteBuffer toByteBuffer(String hexData) {
         return ByteBuffer.wrap(ByteUtils.hexToBytes(hexData.replace(" ", "")));
@@ -424,6 +469,28 @@ class ServerConnectorImplTest {
 
         FieldSetter.setField(server, server.getClass().getDeclaredField("serverConnectionFactory"), connectionFactory);
         return connectionFactory;
+    }
+
+    private ByteBuffer shortHeaderPacket(byte[] dcid, int length) {
+        ByteBuffer buffer = ByteBuffer.allocate(length);
+        buffer.put((byte) 0x41);
+        buffer.put(dcid);
+        while (buffer.hasRemaining()) {
+            buffer.put((byte) 0x5a);
+        }
+        buffer.flip();
+        return buffer;
+    }
+
+    private List<DatagramPacket> captureSentDatagrams(int count) throws Exception {
+        ArgumentCaptor<DatagramPacket> captor = ArgumentCaptor.forClass(DatagramPacket.class);
+        verify(serverSocket, times(count)).send(captor.capture());
+        return captor.getAllValues();
+    }
+
+    private byte[] lastSixteenBytes(DatagramPacket datagram) {
+        int end = datagram.getOffset() + datagram.getLength();
+        return Arrays.copyOfRange(datagram.getData(), end - 16, end);
     }
 
     private RawPacket createPacket(ByteBuffer buffer) {
