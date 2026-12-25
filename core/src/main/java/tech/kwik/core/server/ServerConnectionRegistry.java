@@ -1,5 +1,6 @@
 /*
  * Copyright © 2021, 2022, 2023, 2024, 2025, 2026 Peter Doornbosch
+ * Changed for Pic Sync (Dec 25 2026): stateless reset for a connection the server no longer has. See app/picsync/kwik/README.md.
  *
  * This file is part of Kwik, an implementation of the QUIC protocol in Java.
  *
@@ -33,4 +34,13 @@ public interface ServerConnectionRegistry {
     void deregisterConnectionId(byte[] connectionId);
 
     Stream<ServerConnectionProxy> getAllConnections();
+
+    /**
+     * The stateless reset token for one of this server's connection ids (RFC 9000 section 10.3): the same id always
+     * gives the same token, so the server can answer a packet for a connection it no longer has. Null when this
+     * registry does not derive tokens; a connection then sends random tokens, as before.
+     */
+    default byte[] statelessResetToken(byte[] connectionId) {
+        return null;
+    }
 }

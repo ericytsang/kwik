@@ -1,5 +1,6 @@
 /*
  * Copyright © 2022, 2023, 2024, 2025, 2026 Peter Doornbosch
+ * Changed for Pic Sync (Dec 25 2026): stateless reset for a connection the server no longer has. See app/picsync/kwik/README.md.
  *
  * This file is part of Kwik, an implementation of the QUIC protocol in Java.
  *
@@ -266,7 +267,8 @@ public class ConnectionIdManager implements ConnectionIdProvider {
         assert connectionIdLength > 0;
         ConnectionIdInfo cidInfo = cidRegistry.generateNew();
         connectionRegistry.registerAdditionalConnectionId(cidRegistry.getActive(), cidInfo.getConnectionId());
-        sender.send(new NewConnectionIdFrame(quicVersion, cidInfo.getSequenceNumber(), retirePriorTo, cidInfo.getConnectionId()),
+        byte[] resetToken = connectionRegistry.statelessResetToken(cidInfo.getConnectionId());
+        sender.send(new NewConnectionIdFrame(quicVersion, cidInfo.getSequenceNumber(), retirePriorTo, cidInfo.getConnectionId(), resetToken),
                 App, this::retransmitFrame);
         return cidInfo;
     }
