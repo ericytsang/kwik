@@ -39,6 +39,23 @@ class ServerConnectionRegistryImplTest {
     }
 
     @Test
+    void statelessResetTokenShouldBeSixteenBytesAndTheSameForTheSameConnectionId() {
+        byte[] token = serverConnectionRegistry.statelessResetToken(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 });
+
+        assertThat(token).hasSize(16);
+        assertThat(serverConnectionRegistry.statelessResetToken(new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 })).isEqualTo(token);
+        assertThat(serverConnectionRegistry.statelessResetToken(new byte[] { 8, 7, 6, 5, 4, 3, 2, 1 })).isNotEqualTo(token);
+    }
+
+    @Test
+    void statelessResetTokensShouldDifferBetweenRegistries() {
+        byte[] cid = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 };
+
+        assertThat(new ServerConnectionRegistryImpl(new SysOutLogger()).statelessResetToken(cid))
+                .isNotEqualTo(serverConnectionRegistry.statelessResetToken(cid));
+    }
+
+    @Test
     void removeConnectionShouldRemoveBothOriginalDcidAndActiveCid() {
         // Given
         byte[] originalDcid = new byte[] {1, 2, 3};

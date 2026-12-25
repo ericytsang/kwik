@@ -102,6 +102,22 @@ class ConnectionIdManagerTest {
     }
 
     @Test
+    void newConnectionIdShouldCarryStatelessResetTokenFromRegistry() {
+        // Given
+        byte[] token = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+        when(connectionRegistry.statelessResetToken(any(byte[].class))).thenReturn(token);
+        serverConnectionIdManager.registerPeerCidLimit(4);
+
+        // When
+        serverConnectionIdManager.handshakeFinished();
+
+        // Then
+        ArgumentCaptor<QuicFrame> captor = ArgumentCaptor.forClass(QuicFrame.class);
+        verify(sender, atLeastOnce()).send(captor.capture(), any(), any(Consumer.class));
+        assertThat(((NewConnectionIdFrame) captor.getAllValues().get(0)).getStatelessResetToken()).isEqualTo(token);
+    }
+
+    @Test
     void initialCidsShouldMatchPeerLimitMinusOne() {
         // Given
         serverConnectionIdManager.registerPeerCidLimit(4);
