@@ -16,6 +16,17 @@
  * You should have received a copy of the GNU Lesser General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
+/*
+ * MODIFIED by Pic Sync (Dec 23 2026) from kwik 0.12.3 (kwik-0.12.3-sources.jar). See app/picsync/kwik/README.md.
+ * This is the file of the upstream fix, ptrd/kwik#112, at commit 2573341c (after Eric's review).
+ * What changed: an aborted read (abortReading, close) gives the connection's flow control credit back for the
+ * bytes it leaves unread, and for the bytes that arrive after it until the stream's final size is known; the
+ * stream stays registered until then, so a FIN or RESET_STREAM that follows still reaches it. The stream counts what
+ * it has credited (connectionCredited), so read, reset, reset-at and abort credit each byte once, and it decides
+ * them under one lock (receiveLock), so an abort racing a reset closes the input once.
+ * Why: unpatched, each aborted read leaked up to a stream window of connection credit, and after about 10 the
+ * peer could send nothing more on any stream. Remove when a kwik release has the upstream fix.
+ */
 package tech.kwik.core.stream;
 
 import tech.kwik.core.StreamClosedException;
@@ -31,6 +42,10 @@ import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.Condition;
+import java.util.concurrent.locks.ReentrantLock;
 
 import static tech.kwik.core.QuicConstants.TransportErrorCode.FINAL_SIZE_ERROR;
 import static tech.kwik.core.QuicConstants.TransportErrorCode.FLOW_CONTROL_ERROR;
@@ -51,17 +66,25 @@ class StreamInputStreamImpl extends StreamInputStream {
     private volatile boolean reset;
     private volatile Thread blockingReaderThread;
     private final ReceiveBuffer receiveBuffer;
-    private final Object addMonitor = new Object();
+    // Guards the receive buffer and the flow control state that reading, receiving and closing change
+    private final ReentrantLock receiveLock = new ReentrantLock();
+    // Signalled (under receiveLock) when data is added, for a reader waiting for it
+    private final Condition dataAdded = receiveLock.newCondition();
     private long lastCommunicatedMaxData;
     private final long receiverMaxDataIncrement;
     private long largestOffsetReceived;
     private long receiverFlowControlLimit;
+    // Bytes of this stream already credited to the connection flow control: the bytes read, plus the bytes that
+    // will never be read (because of a reset or an abort). Once the stream is done, this equals its final size.
+    private long connectionCredited;
     private volatile boolean aborted;
     private volatile long finalSize = -1;
     // https://www.ietf.org/archive/id/draft-ietf-quic-reliable-stream-reset-07.html
     // "... a variant of stream resets that reliably delivers the beginning of a stream up to a sender-specified offset, communicated using the RESET_STREAM_AT frame."
     private volatile boolean resetAt;
     private volatile long resetAtReliableSize;
+    // See closeInputAfterAbortOnce
+    private final AtomicBoolean inputClosedAfterAbort = new AtomicBoolean(false);
 
     public StreamInputStreamImpl(QuicStreamImpl quicStream, long receiveBufferSize, ConnectionMemoryBudget connectionMemoryBudget, Logger log) {
         this.quicStream = quicStream;
@@ -104,8 +127,11 @@ class StreamInputStreamImpl extends StreamInputStream {
             finalSize = frame.getUpToOffset();
         }
 
-        if (!aborted && !closed && !reset) {
-            synchronized (addMonitor) {
+        // Under receiveLock, so an abort at the same time comes before (and the data is credited here) or after (and
+        // the abort credits it).
+        receiveLock.lock();
+        try {
+            if (!aborted && !closed && !reset) {
                 if (frame.getUpToOffset() > receiverFlowControlLimit) {
                     log.error("Flow control error on stream " + quicStream.streamId + ": frame up to offset " + frame.getUpToOffset() + " exceeds flow control limit " + receiverFlowControlLimit);
                     throw new TransportError(FLOW_CONTROL_ERROR);
@@ -113,12 +139,26 @@ class StreamInputStreamImpl extends StreamInputStream {
                 receiveBuffer.add(frame);
                 long largestOffsetIncrease = Long.max(0, frame.getUpToOffset() - largestOffsetReceived);
                 largestOffsetReceived = Long.max(largestOffsetReceived, frame.getUpToOffset());
-                addMonitor.notifyAll();
+                dataAdded.signalAll();
                 return largestOffsetIncrease;
             }
+            else if (closed && !aborted && !reset) {
+                // Reading was aborted, so nothing will read these bytes. Count them (the peer counts
+                // them against the connection limit) and credit them at once.
+                long largestOffsetIncrease = Long.max(0, frame.getUpToOffset() - largestOffsetReceived);
+                largestOffsetReceived = Long.max(largestOffsetReceived, frame.getUpToOffset());
+                creditConnectionUpTo(largestOffsetReceived);
+                if (finalSize >= 0) {
+                    closeInputAfterAbortOnce();
+                }
+                return largestOffsetIncrease;
+            }
+            else {
+                return 0;
+            }
         }
-        else {
-            return 0;
+        finally {
+            receiveLock.unlock();
         }
     }
 
@@ -172,11 +212,12 @@ class StreamInputStreamImpl extends StreamInputStream {
             try {
                 blockingReaderThread = Thread.currentThread();
 
-                if (aborted || closed || reset) {
-                    throw new StreamClosedException(aborted ? "Connection closed" : closed ? "Stream closed" : "Stream reset by peer");
-                }
-
-                synchronized (addMonitor) {
+                receiveLock.lock();
+                try {
+                    // Under receiveLock: an abort or reset that discarded the data must not read as the end of the stream
+                    if (aborted || closed || reset) {
+                        throw new StreamClosedException(aborted ? "Connection closed" : closed ? "Stream closed" : "Stream reset by peer");
+                    }
                     int bytesRead = receiveBuffer.read(ByteBuffer.wrap(buffer, offset, len));
                     if (bytesRead > 0) {
                         updateAllowedFlowControl(bytesRead);
@@ -196,11 +237,14 @@ class StreamInputStreamImpl extends StreamInputStream {
 
                     // Nothing read: block until bytes can be read, read timeout or abort
                     try {
-                        addMonitor.wait(waitPeriod);
+                        dataAdded.await(waitPeriod, TimeUnit.MILLISECONDS);
                     }
                     catch (InterruptedException e) {
                         // Nothing to do here: read will be abort in next loop iteration with IOException
                     }
+                }
+                finally {
+                    receiveLock.unlock();
                 }
 
                 if (receiveBuffer.bytesAvailable() == 0) {
@@ -241,13 +285,35 @@ class StreamInputStreamImpl extends StreamInputStream {
         //  STOP_SENDING frame to prompt closure of the stream in the opposite direction. This typically indicates that
         //  the receiving application is no longer reading data it receives from the stream, but it is not a guarantee
         //  that incoming data will be ignored."
-        if (!receiveBuffer.allDataReceived()) {
-            quicStream.connection.send(new StopSendingFrame(quicStream.quicVersion, quicStream.streamId, errorCode), this::retransmitStopInput, true);
+        // Under receiveLock, so that a read, a received frame or a reset at the same time comes either before or after
+        // the abort, and the abort's credit and close neither repeat nor miss theirs.
+        receiveLock.lock();
+        try {
+            if (closed || aborted) {
+                // A second abort (or close after abort) must not credit the same bytes twice.
+                return;
+            }
+            if (!receiveBuffer.allDataReceived()) {
+                quicStream.connection.send(new StopSendingFrame(quicStream.quicVersion, quicStream.streamId, errorCode), this::retransmitStopInput, true);
+            }
+            closed = true;
+            receiveBuffer.discardAllData();
+            if (!reset) {
+                // Nothing will read the rest: credit all that is counted (up to the final size when known; after a
+                // RESET_STREAM_AT that is what is left of its reliable part, as it credited the bytes above it).
+                creditConnectionUpTo(finalSize >= 0 ? finalSize : largestOffsetReceived);
+                if (finalSize >= 0) {
+                    closeInputAfterAbortOnce();
+                }
+                // else: stay registered until the FIN or RESET_STREAM gives the final size; addDataFrom and
+                // terminate credit what arrives until then and close the input.
+            }
+            // else: terminate() already credited what the reset left unread and closed the input.
         }
-        closed = true;
-        receiveBuffer.discardAllData();
+        finally {
+            receiveLock.unlock();
+        }
         interruptBlockingReader();
-        quicStream.inputClosed();
     }
 
     private void retransmitStopInput(QuicFrame lostFrame) {
@@ -261,6 +327,7 @@ class StreamInputStreamImpl extends StreamInputStream {
     private void updateAllowedFlowControl(int bytesRead) {
         // Slide flow control window forward (with as many bytes as are read)
         receiverFlowControlLimit += bytesRead;
+        connectionCredited += bytesRead;
         quicStream.updateConnectionFlowControl(bytesRead);
         // Avoid sending flow control updates with every single read; check diff with last send max data
         if (receiverFlowControlLimit - lastCommunicatedMaxData > receiverMaxDataIncrement) {
@@ -299,14 +366,25 @@ class StreamInputStreamImpl extends StreamInputStream {
         if (finalSize < 0) {
             finalSize = finalSizeOfReset;
         }
-        if (!aborted && !closed && !reset) {
-            reset = true;
-            // Determine number of bytes that will not be read by the application (due to the reset), but that do occupy space in the flow control window.
-            long unusedFlowControlCredits = finalSize - receiveBuffer.readOffset();
-            receiveBuffer.discardAllData();
-            interruptBlockingReader();
-            quicStream.inputClosed();
-            quicStream.updateConnectionFlowControl(unusedFlowControlCredits);
+        // Under receiveLock, so an abort at the same time comes before (and this ends its reading) or after (and it
+        // finds the stream reset): the input is closed and its bytes credited once.
+        receiveLock.lock();
+        try {
+            if (!aborted && !closed && !reset) {
+                reset = true;
+                receiveBuffer.discardAllData();
+                interruptBlockingReader();
+                quicStream.inputClosed();
+                // The bytes that will not be read by the application (due to the reset), but that do occupy space in the
+                // flow control window.
+                creditConnectionUpTo(finalSize);
+            }
+            else if (closed && !aborted && !reset) {
+                finishAbortedReading(finalSizeOfReset);
+            }
+        }
+        finally {
+            receiveLock.unlock();
         }
         return increment;
     }
@@ -332,40 +410,84 @@ class StreamInputStreamImpl extends StreamInputStream {
             largestOffsetIncrement = finalSize - largestOffsetReceived;
         }
 
-        if (!aborted && !closed && !reset) {
-            // https://www.ietf.org/archive/id/draft-ietf-quic-reliable-stream-reset-07.html#section-5.2
-            // "When receiving a RESET_STREAM_AT frame with a lower Reliable Size, the receiver only needs to provide
-            //  data up the lower Reliable Size to the application. "
-            if (!resetAt || reliableSize < resetAtReliableSize) {
-                resetAtReliableSize = reliableSize;
-                resetAt = true;
-            }
+        // Under receiveLock, so an abort at the same time comes before (and this ends its reading) or after (and it
+        // finds the stream reset): the input is closed and its bytes credited once.
+        receiveLock.lock();
+        try {
+            if (!aborted && !closed && !reset) {
+                // https://www.ietf.org/archive/id/draft-ietf-quic-reliable-stream-reset-07.html#section-5.2
+                // "When receiving a RESET_STREAM_AT frame with a lower Reliable Size, the receiver only needs to provide
+                //  data up the lower Reliable Size to the application. "
+                if (!resetAt || reliableSize < resetAtReliableSize) {
+                    resetAtReliableSize = reliableSize;
+                    resetAt = true;
+                }
 
-            receiveBuffer.discardDataBeyond(reliableSize);
+                receiveBuffer.discardDataBeyond(reliableSize);
 
-            // Return flow control credits for bytes above reliableSize that were counted but won't be consumed.
-            if (finalSizeOfReset > reliableSize) {
-                long unusedBytes = finalSizeOfReset - Long.max(reliableSize, receiveBuffer.readOffset());
-                if (unusedBytes > 0) {
-                    quicStream.updateConnectionFlowControl((int) unusedBytes);
+                // Return flow control credits for bytes above the reliable size that were counted but won't be consumed:
+                // all of the final size, but for the reliable bytes still to be read (which reads credit).
+                long stillToRead = Long.max(0, resetAtReliableSize - receiveBuffer.readOffset());
+                creditConnectionUpTo(finalSizeOfReset - stillToRead);
+
+                // If the application has already read past reliableSize, signal the reset immediately.
+                if (receiveBuffer.readOffset() >= resetAtReliableSize) {
+                    reset = true;
+                    interruptBlockingReader();
+                    quicStream.inputClosed();
+                    receiveBuffer.discardAllData();
                 }
             }
-
-            // If the application has already read past reliableSize, signal the reset immediately.
-            if (receiveBuffer.readOffset() >= resetAtReliableSize) {
-                reset = true;
-                interruptBlockingReader();
-                quicStream.inputClosed();
-                receiveBuffer.discardAllData();
+            else if (closed && !aborted && !reset) {
+                finishAbortedReading(finalSizeOfReset);
             }
         }
+        finally {
+            receiveLock.unlock();
+        }
         return largestOffsetIncrement;
+    }
+
+    /**
+     * A reset (RESET_STREAM or RESET_STREAM_AT) of a stream whose reading was aborted: nothing will read its data, so
+     * credit the connection flow control up to the final size, and close the input now that the final size is known.
+     * Called under receiveLock.
+     */
+    private void finishAbortedReading(long finalSizeOfReset) {
+        assert receiveLock.isHeldByCurrentThread();
+        reset = true;
+        largestOffsetReceived = Long.max(largestOffsetReceived, finalSizeOfReset);
+        creditConnectionUpTo(finalSize);
+        closeInputAfterAbortOnce();
+    }
+
+    /**
+     * Credits the connection flow control with what this stream has not credited yet of its first [total] bytes, so
+     * that no byte is credited twice, whichever of read, reset, reset-at and abort credit it.
+     */
+    private void creditConnectionUpTo(long total) {
+        assert receiveLock.isHeldByCurrentThread();
+        long owed = total - connectionCredited;
+        if (owed > 0) {
+            connectionCredited = total;
+            quicStream.updateConnectionFlowControl(owed);
+        }
     }
 
     void abort() {
         aborted = true;
         receiveBuffer.discardAllData();
         interruptBlockingReader();
+    }
+
+    /**
+     * After an aborted read, the input is closed once its final size is known. Only once: for a
+     * stream the peer opened, closing it lets the peer open another.
+     */
+    private void closeInputAfterAbortOnce() {
+        if (inputClosedAfterAbort.compareAndSet(false, true)) {
+            quicStream.inputClosed();
+        }
     }
 
     private void interruptBlockingReader() {
