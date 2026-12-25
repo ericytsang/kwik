@@ -58,6 +58,17 @@ public class NewConnectionIdFrame extends QuicFrame {
         random.nextBytes(statelessResetToken);
     }
 
+    /**
+     * A frame with a given stateless reset token, as a server sends that derives its tokens from the connection id
+     * (so it can answer a packet for a connection it no longer has with a stateless reset). A null token is random.
+     */
+    public NewConnectionIdFrame(Version quicVersion, int sequenceNr, int retirePriorTo, byte[] newSourceConnectionId, byte[] statelessResetToken) {
+        this(quicVersion, sequenceNr, retirePriorTo, newSourceConnectionId);
+        if (statelessResetToken != null) {
+            this.statelessResetToken = statelessResetToken;
+        }
+    }
+
     @Override
     public int getFrameLength() {
         return 1 + VariableLengthInteger.bytesNeeded(sequenceNr)

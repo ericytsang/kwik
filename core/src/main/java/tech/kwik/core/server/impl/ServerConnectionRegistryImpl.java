@@ -23,9 +23,14 @@ import tech.kwik.core.server.ServerConnectionRegistry;
 import tech.kwik.core.util.Bytes;
 import tech.kwik.core.util.SecureHash;
 
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
+
 import java.net.InetSocketAddress;
+import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
@@ -46,6 +51,8 @@ public class ServerConnectionRegistryImpl implements ServerConnectionRegistry {
     private final Lock checkEmptyLock;
     private final Condition allConnectionsClosed;
     private final SecureHash secureHash;
+    // RFC 9000 section 10.3.2: a token is a keyed hash of the connection id, under a key this server keeps for its life
+    private final SecretKeySpec resetKey;
 
     ServerConnectionRegistryImpl(Logger log) {
         this.log = log;
@@ -57,6 +64,10 @@ public class ServerConnectionRegistryImpl implements ServerConnectionRegistry {
         byte[] seed = new byte[16];
         new SecureRandom().nextBytes(seed);
         secureHash = new SecureHash(seed);
+
+        byte[] key = new byte[32];
+        new SecureRandom().nextBytes(key);
+        resetKey = new SecretKeySpec(key, "HmacSHA256");
     }
 
     @Override
@@ -148,6 +159,19 @@ public class ServerConnectionRegistryImpl implements ServerConnectionRegistry {
     @Override
     public Stream<ServerConnectionProxy> getAllConnections() {
         return currentConnections.values().stream().distinct();
+    }
+
+    @Override
+    public byte[] statelessResetToken(byte[] connectionId) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(resetKey);
+            return Arrays.copyOf(mac.doFinal(connectionId), 16);
+        }
+        catch (GeneralSecurityException noHmac) {
+            // every Java platform has HmacSHA256; without it, connections send random tokens as before
+            return null;
+        }
     }
 
     private void checkAllConnectionsClosed() {

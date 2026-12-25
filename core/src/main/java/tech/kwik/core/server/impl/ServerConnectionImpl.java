@@ -98,6 +98,7 @@ public class ServerConnectionImpl extends QuicConnectionImpl implements ServerCo
     private final Consumer<ServerConnectionImpl> closeCallback;
     private final StreamManager streamManager;
     private final ConnectionIdManager connectionIdManager;
+    private final ServerConnectionRegistry connectionRegistry;
     private final ServerConnectionSocketManager socketManager;
     private volatile String negotiatedApplicationProtocol;
     private volatile long bytesReceived;
@@ -138,6 +139,7 @@ public class ServerConnectionImpl extends QuicConnectionImpl implements ServerCo
         super(originalVersion, Role.Server, null, configuration, Bytes.bytesToHex(originalDcid), new LogProxy(log, originalDcid));
         this.originalVersion = originalVersion;
         this.initialClientAddress = initialClientAddress;
+        this.connectionRegistry = connectionRegistry;
         usingIPv4 = InetTools.isIPv4(initialClientAddress.getAddress());
         this.bufferedInitialCrypto = cryptoStream;
         this.retrySourceConnectionId = retryScid;
@@ -405,6 +407,9 @@ public class ServerConnectionImpl extends QuicConnectionImpl implements ServerCo
         // As long as the (unfinished) connection migration feature is not enabled, the client must not try to migrate.
         serverTransportParams.setDisableMigration(!connectionMigrationEnabled);
         serverTransportParams.setInitialSourceConnectionId(connectionIdManager.getInitialConnectionId());
+        // https://www.rfc-editor.org/rfc/rfc9000.html#section-18.2: the token for the connection id the server chose in
+        // the handshake, so a client still sending to it after the server lost the connection hears a stateless reset
+        serverTransportParams.setStatelessResetToken(connectionRegistry.statelessResetToken(connectionIdManager.getInitialConnectionId()));
         // https://www.rfc-editor.org/rfc/rfc9000.html#section-7.3
         // "When the handshake includes a Retry (Figure 8), the server sets original_destination_connection_id to S1,
         //  retry_source_connection_id to S2, and initial_source_connection_id to S3."

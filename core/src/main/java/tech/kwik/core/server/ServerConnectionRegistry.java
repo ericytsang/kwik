@@ -33,4 +33,13 @@ public interface ServerConnectionRegistry {
     void deregisterConnectionId(byte[] connectionId);
 
     Stream<ServerConnectionProxy> getAllConnections();
+
+    /**
+     * The stateless reset token for one of this server's connection ids (RFC 9000 section 10.3): the same id always
+     * gives the same token, so the server can answer a packet for a connection it no longer has. Null when this
+     * registry does not derive tokens; a connection then sends random tokens, as before.
+     */
+    default byte[] statelessResetToken(byte[] connectionId) {
+        return null;
+    }
 }

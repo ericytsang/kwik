@@ -266,7 +266,8 @@ public class ConnectionIdManager implements ConnectionIdProvider {
         assert connectionIdLength > 0;
         ConnectionIdInfo cidInfo = cidRegistry.generateNew();
         connectionRegistry.registerAdditionalConnectionId(cidRegistry.getActive(), cidInfo.getConnectionId());
-        sender.send(new NewConnectionIdFrame(quicVersion, cidInfo.getSequenceNumber(), retirePriorTo, cidInfo.getConnectionId()),
+        byte[] resetToken = connectionRegistry.statelessResetToken(cidInfo.getConnectionId());
+        sender.send(new NewConnectionIdFrame(quicVersion, cidInfo.getSequenceNumber(), retirePriorTo, cidInfo.getConnectionId(), resetToken),
                 App, this::retransmitFrame);
         return cidInfo;
     }

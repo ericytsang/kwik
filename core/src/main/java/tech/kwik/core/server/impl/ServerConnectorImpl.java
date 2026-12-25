@@ -56,6 +56,7 @@ import java.nio.ByteBuffer;
 import java.security.KeyStore;
 import java.security.cert.CertificateException;
 import java.security.spec.InvalidKeySpecException;
+import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
@@ -88,6 +89,11 @@ public class ServerConnectorImpl implements ServerConnector {
     private final RetryTokenManager retryTokenManager;
     private volatile boolean acceptingNewConnections;
     private final Thread serverReceiveLoop;
+    // https://www.rfc-editor.org/rfc/rfc9000.html#section-10.3: "the smallest possible packet (...) is 21 bytes"; 43 is
+    // the size of a short header packet with a 20-byte connection id and a minimal payload, so a reset looks like one
+    private static final int MIN_STATELESS_RESET_LENGTH = 21;
+    private static final int STATELESS_RESET_LENGTH = 43;
+    private final SecureRandom resetRandom = new SecureRandom();
     private volatile boolean closing;
 
     /**
@@ -406,7 +412,39 @@ public class ServerConnectorImpl implements ServerConnector {
         data.rewind();
         Optional<ServerConnectionProxy> connection = connectionRegistry.isExistingConnection(clientAddress, dcid);
         connection.ifPresentOrElse(c -> c.parsePackets(0, Instant.now(), data, clientAddress),
-                () -> log.warn("Discarding short header packet addressing non existent connection " + Bytes.bytesToHex(dcid)));
+                () -> {
+                    log.warn("Discarding short header packet addressing non existent connection " + Bytes.bytesToHex(dcid));
+                    sendStatelessReset(clientAddress, dcid, data.limit());
+                });
+    }
+
+    /**
+     * https://www.rfc-editor.org/rfc/rfc9000.html#section-10.3
+     * "An endpoint that receives packets that it cannot process sends a packet in the following layout: (...) a
+     *  Stateless Reset." The token is the one this server gave the client for {@code dcid}, derived again from the id,
+     * so a client whose connection this server dropped (for example after an internal error) closes at once rather than
+     * at its idle timeout. A restarted connector has a new key: its resets match no token, and the client ignores them.
+     * "An endpoint MUST ensure that every Stateless Reset that it sends is smaller than the packet that triggered it":
+     * so a reset never answers a reset, and a packet too short for a smaller reset of at least 21 bytes gets none.
+     */
+    private void sendStatelessReset(InetSocketAddress clientAddress, byte[] dcid, int receivedLength) {
+        byte[] token = connectionRegistry.statelessResetToken(dcid);
+        int length = Math.min(receivedLength - 1, STATELESS_RESET_LENGTH);
+        if (token == null || length < MIN_STATELESS_RESET_LENGTH) {
+            return;
+        }
+        byte[] reset = new byte[length];
+        resetRandom.nextBytes(reset);
+        // a short header: header form 0, fixed bit 1, the rest unpredictable
+        reset[0] = (byte) ((reset[0] & 0x3f) | 0x40);
+        System.arraycopy(token, 0, reset, length - token.length, token.length);
+        try {
+            serverSocket.send(new DatagramPacket(reset, reset.length, clientAddress.getAddress(), clientAddress.getPort()));
+            log.info("Sent stateless reset for non existent connection " + Bytes.bytesToHex(dcid));
+        }
+        catch (IOException e) {
+            log.error("Sending stateless reset failed", e);
+        }
     }
 
     private ServerConnectionProxy createNewConnection(int versionValue, InetSocketAddress clientAddress, byte[] scid, byte[] originalDcid) {
