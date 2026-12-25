@@ -71,6 +71,22 @@ class QuicConnectionImplTest {
     }
 
     //region init
+    //region close reason
+    @Test
+    void closeReasonShouldBeTheMessageTheTransportErrorWasRaisedWith() {
+        TransportError error = new TransportError(QuicConstants.TransportErrorCode.INTERNAL_ERROR, "excessive memory use");
+
+        assertThat(QuicConnectionImpl.closeReason(error)).isEqualTo("excessive memory use");
+    }
+
+    @Test
+    void closeReasonShouldBeNullForTransportErrorRaisedWithoutMessage() {
+        TransportError error = new TransportError(QuicConstants.TransportErrorCode.FINAL_SIZE_ERROR);
+
+        assertThat(QuicConnectionImpl.closeReason(error)).isNull();
+    }
+    //endregion
+
     @Test
     void cryptoStreamsLazilyAddedInAnyOrderShouldResultInConsistentState() {
         // When
