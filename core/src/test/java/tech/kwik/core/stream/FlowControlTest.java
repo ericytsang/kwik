@@ -28,7 +28,11 @@ import tech.kwik.core.frame.MaxStreamDataFrame;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Field;
+import java.util.HashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ScheduledExecutorService;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -549,5 +553,46 @@ class FlowControlTest {
         BlockReason blockReason = fc.getFlowControlBlockReason(stream);
         assertThat(blockReason).isEqualTo(BlockReason.DATA_BLOCKED);
         assertThat(fc.getConnectionDataLimit()).isEqualTo(100);
+    }
+
+    @Test
+    void blockReasonForAStreamClosedByAnotherThreadDuringTheCheckDoesNotThrow() throws Exception {
+        // Given
+        FlowControl fc = new FlowControl(Role.Client, 1000, 100, 100, 100);
+        QuicStreamImpl stream = new QuicStreamImpl(1, role, conn, sm, fc);
+        CountDownLatch closed = new CountDownLatch(1);
+        // A map that, at the first check, has another thread close the stream (as the receiver thread handling a
+        // STOP_SENDING may) and waits briefly for it, so the close lands between the check and the get.
+        HashMap<Integer, Long> allowed = new HashMap<>() {
+            boolean armed = true;
+            @Override
+            public boolean containsKey(Object key) {
+                boolean held = super.containsKey(key);
+                if (held && armed) {
+                    armed = false;
+                    new Thread(() -> { fc.streamClosed(stream); closed.countDown(); }).start();
+                    try {
+                        closed.await(300, TimeUnit.MILLISECONDS);
+                    }
+                    catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return held;
+            }
+        };
+        Field field = FlowControl.class.getDeclaredField("maxStreamDataAllowed");
+        field.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        java.util.Map<Integer, Long> current = (java.util.Map<Integer, Long>) field.get(fc);
+        allowed.putAll(current);
+        field.set(fc, allowed);
+
+        // When
+        BlockReason blockReason = fc.getFlowControlBlockReason(stream);
+
+        // Then
+        assertThat(blockReason).isEqualTo(BlockReason.NOT_BLOCKED);
+        assertThat(closed.await(5, TimeUnit.SECONDS)).isTrue();
     }
 }
