@@ -138,17 +138,21 @@ public class FlowControl {
      */
     public BlockReason getFlowControlBlockReason(QuicStream stream) {
         int streamId = stream.getStreamId();
-        if (! maxStreamDataAllowed.containsKey(streamId)) {
+        // Under the lock, as streamClosed removes both entries under it: a stream closed by another thread between the
+        // check and the get would leave the get null, and an exception on the sender thread aborts the connection.
+        synchronized (this) {
+            if (! maxStreamDataAllowed.containsKey(streamId)) {
+                return BlockReason.NOT_BLOCKED;
+            }
+            if (maxStreamDataAssigned.get(streamId).equals(maxStreamDataAllowed.get(streamId))) {
+                return BlockReason.STREAM_DATA_BLOCKED;
+            }
+            if (maxDataAllowed == maxDataAssigned) {
+                return BlockReason.DATA_BLOCKED;
+            }
+
             return BlockReason.NOT_BLOCKED;
         }
-        if (maxStreamDataAssigned.get(streamId).equals(maxStreamDataAllowed.get(streamId))) {
-            return BlockReason.STREAM_DATA_BLOCKED;
-        }
-        if (maxDataAllowed == maxDataAssigned) {
-            return BlockReason.DATA_BLOCKED;
-        }
-
-        return BlockReason.NOT_BLOCKED;
     }
 
     /**
