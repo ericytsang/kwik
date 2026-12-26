@@ -16,6 +16,12 @@
  * You should have received a copy of the GNU Lesser General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
+/*
+ * MODIFIED by Pic Sync (Dec 26 2026) from kwik 0.12.3 (its v0.12.3 tag). See app/picsync/kwik/README.md, patch 4.
+ * What changed: getStreamFrame reads the head of the send queue once per step and stops at an empty queue, as a
+ * reset or abort can clear the queue from another thread between an isEmpty check and a peek; unpatched, the
+ * peek's null threw a NullPointerException on the sender thread, which aborted the whole connection.
+ */
 package tech.kwik.core.stream;
 
 import tech.kwik.core.frame.StreamFrame;
@@ -126,8 +132,12 @@ public class SendBuffer {
         int nrOfBytes = 0;
         byte[] dataToSend = new byte[maxBytesToSend];
         boolean finalFrame = false;
-        while (nrOfBytes < maxBytesToSend && !sendQueue.isEmpty()) {
+        while (nrOfBytes < maxBytesToSend) {
+            // A reset or abort can clear the queue from another thread at any moment: peek once, and stop when empty.
             ByteBuffer buffer = sendQueue.peek();
+            if (buffer == null) {
+                break;
+            }
             int position = nrOfBytes;
             if (buffer.remaining() <= maxBytesToSend - nrOfBytes) {
                 // All bytes remaining in buffer will fit in stream frame
@@ -142,7 +152,7 @@ public class SendBuffer {
             }
         }
 
-        if (!sendQueue.isEmpty() && sendQueue.peek() == END_OF_STREAM_MARKER) {
+        if (sendQueue.peek() == END_OF_STREAM_MARKER) {
             finalFrame = true;
             sendQueue.poll();
         }

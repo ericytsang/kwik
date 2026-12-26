@@ -20,8 +20,14 @@ package tech.kwik.core.stream;
 
 import org.junit.jupiter.api.Test;
 
+import tech.kwik.core.frame.StreamFrame;
+import tech.kwik.core.impl.Version;
+
 import java.io.IOException;
+import java.lang.reflect.Field;
+import java.nio.ByteBuffer;
 import java.time.Instant;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -30,6 +36,64 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class SendBufferTest {
+
+    @Test
+    void streamFrameIsTakenSafelyWhenBufferIsClearedConcurrently() throws Exception {
+        // Given a buffer with data, whose queue is cleared (as a reset or abort does from another thread) right after
+        // the sender's first look at it
+        SendBuffer sendBuffer = new SendBuffer(null);
+        ClearingQueue queue = new ClearingQueue(sendBuffer);
+        Field field = SendBuffer.class.getDeclaredField("sendQueue");
+        field.setAccessible(true);
+        field.set(sendBuffer, queue);
+        sendBuffer.write(new byte[120], 0, 120);
+        queue.clearAtNextLook = true;
+
+        // When
+        StreamFrame frame = sendBuffer.getStreamFrame(Version.getDefault(), 4, 0, 1000);
+
+        // Then: no exception; the data the sender already held may go out, but no end of stream is signalled
+        assertThat(queue.cleared).isEqualTo(1);
+        assertThat(frame).isNotNull();
+        assertThat(frame.isFinal()).isFalse();
+        assertThat(sendBuffer.hasData()).isFalse();
+    }
+
+    private static class ClearingQueue extends ConcurrentLinkedDeque<ByteBuffer> {
+        private final SendBuffer owner;
+        volatile boolean clearAtNextLook;
+        volatile int cleared;
+
+        ClearingQueue(SendBuffer owner) {
+            this.owner = owner;
+        }
+
+        @Override
+        public boolean isEmpty() {
+            boolean empty = super.isEmpty();
+            if (!empty) {
+                clearIfArmed();
+            }
+            return empty;
+        }
+
+        @Override
+        public ByteBuffer peek() {
+            ByteBuffer head = super.peek();
+            if (head != null) {
+                clearIfArmed();
+            }
+            return head;
+        }
+
+        private void clearIfArmed() {
+            if (clearAtNextLook) {
+                clearAtNextLook = false;
+                cleared++;
+                owner.clear();
+            }
+        }
+    }
 
     @Test
     void clearShouldWakeUpBlockedWriter() throws Exception {
